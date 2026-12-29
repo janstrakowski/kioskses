@@ -57,10 +57,8 @@ It supports running as a **system-wide root daemon** (with per-session Unix user
 ### Control Socket Path Resolution
 
 Resolved in order of precedence:
-1. `KIOSKSES_SOCKET` environment variable (if set and non-empty)
-2. `/run/kioskses/control.sock` when effective UID is `0` (root)
-3. `$XDG_RUNTIME_DIR/kioskses/control.sock` when `XDG_RUNTIME_DIR` is set and non-empty
-4. `/tmp/kioskses-<uid>/control.sock` as fallback
+1. `KIOSKSES_SOCKET` environment variable (if set and non-empty; used for tests and per-user/custom deployments)
+2. `/run/kioskses/control.sock` (system-wide daemon socket, used by default for all users)
 
 ### Sessions Root Directory Resolution
 
@@ -82,7 +80,7 @@ Resolved in order of precedence:
 | `user.txt` ownership | `root:root`, mode `0644` (creator recorded automatically if non-root) | Daemon user, mode `0600` |
 | Running as other users | Supported (`setgroups`, `setgid`, `setuid`) | Disallowed (own UID only) |
 
-> **Note:** When a non-root user talks to a **root** daemon, the client must resolve the same socket path. Because `manager_socket_path()` checks `euid == 0`, non-root clients talking to a system-wide root daemon should have `KIOSKSES_SOCKET=/run/kioskses/control.sock` set in their environment if their own `XDG_RUNTIME_DIR` would otherwise point elsewhere.
+> **Note:** Non-root clients connect to `/run/kioskses/control.sock` by default, so they automatically talk to the system-wide root daemon without setting `KIOSKSES_SOCKET`. To run a separate per-user daemon, set `KIOSKSES_SOCKET` (and optionally `KIOSKSES_SESSIONS_DIR`) for both the daemon and its clients.
 
 ---
 

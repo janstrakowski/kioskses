@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           kioskses
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Manage named permanent shell sessions through a manager daemon
 
@@ -13,7 +13,7 @@ Source1:        %{name}-%{version}-vendor.tar.gz
 BuildRequires:  gcc
 BuildRequires:  systemd-rpm-macros
 Requires:       systemd
-Recommends:     acl
+Requires:       acl
 
 %description
 KioskSes is a Linux service for spawning persistent terminal sessions and
@@ -55,5 +55,9 @@ install -D -m 0644 packaging/kioskses.service %{buildroot}%{_unitdir}/kioskses.s
 %{_unitdir}/kioskses.service
 
 %changelog
+* Tue Dec 29 2026 Jan Aleksander Strąkowski <janstrakowski@proton.me> - 0.1.1-1
+- Default client socket path to /run/kioskses/control.sock for non-root users
+- Change acl dependency from Recommends to Requires
+
 * Tue Dec 29 2026 Jan Aleksander Strąkowski <janstrakowski@proton.me> - 0.1.0-1
 - Initial AlmaLinux RPM package

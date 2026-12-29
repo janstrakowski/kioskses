@@ -41,24 +41,15 @@ impl SessionPaths {
 
 /// Resolve the manager control socket path.
 /// Precedence:
-/// 1. `KIOSKSES_SOCKET` env var (for isolated tests / custom deployments)
-/// 2. `/run/kioskses/control.sock` when running as root (uid 0)
-/// 3. `$XDG_RUNTIME_DIR/kioskses/control.sock` (or `/tmp/kioskses-$UID/control.sock`)
+/// 1. `KIOSKSES_SOCKET` env var (for isolated tests / per-user or custom deployments)
+/// 2. `/run/kioskses/control.sock` (system-wide daemon socket)
 pub fn manager_socket_path() -> PathBuf {
     if let Ok(p) = std::env::var("KIOSKSES_SOCKET") {
         if !p.is_empty() {
             return PathBuf::from(p);
         }
     }
-    if current_euid() == 0 {
-        return PathBuf::from("/run/kioskses/control.sock");
-    }
-    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        if !xdg.is_empty() {
-            return PathBuf::from(xdg).join("kioskses").join("control.sock");
-        }
-    }
-    PathBuf::from(format!("/tmp/kioskses-{}/control.sock", current_euid()))
+    PathBuf::from("/run/kioskses/control.sock")
 }
 
 /// Resolve the root directory containing named session subdirectories.
