@@ -66,7 +66,7 @@ jobs:
 
       - name: Test RPM installation and runtime in clean AlmaLinux 8 container
         run: |
-          docker run --rm -v "${{ github.workspace }}/dist:/dist:ro" almalinux:8 bash -euxc '
+          docker run -i --rm -v "${{ github.workspace }}/dist:/dist:ro" almalinux:8 bash -eux <<'EOF'
             dnf -y install /dist/kioskses-*.x86_64.rpm
             command -v kioskses setfacl getfacl
 
@@ -97,7 +97,7 @@ jobs:
             kioskses perm demo | grep -q "user:bob:r--"
             kioskses perm demo revoke user bob read autostart
 
-            # Retry persistence & execution (anchor ^RETRY_OK$ so BIOS echo line isn't counted)
+            # Retry persistence & execution (anchor ^RETRY_OK$ so BIOS echo line is not counted)
             kioskses retry demo on
             kioskses retry demo delay 50
             kioskses retry demo times 1
@@ -127,7 +127,7 @@ jobs:
             kioskses close demo
             ! test -d /var/lib/kioskses/sessions/demo
             echo "CLEAN ALMA8 RPM TEST PASSED"
-          '
+          EOF
 
       - name: Upload RPM artifacts
         uses: actions/upload-artifact@v4
