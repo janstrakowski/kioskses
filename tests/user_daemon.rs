@@ -360,3 +360,74 @@ fn user_namespace_root_manager_works() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn workdir_setting_persists_and_applies_to_exec() {
+    let mut mgr = TestManager::new_unstarted("workdir");
+    mgr.start();
+
+    let target_dir = mgr.root.join("custom workdir");
+    fs::create_dir_all(&target_dir).unwrap();
+    let target_str = target_dir.to_string_lossy().into_owned();
+
+    assert!(mgr.run(&["open", "wd"]).status.success());
+
+    // Default status shows workdir=(default).
+    let status = mgr.run(&["status", "wd"]);
+    let st = String::from_utf8_lossy(&status.stdout);
+    assert!(st.contains("workdir=(default)"), "unexpected status:\n{st}");
+
+    // Relative and non-existent paths are rejected.
+    assert!(!mgr.run(&["workdir", "wd", "relative/path"]).status.success());
+    let missing = mgr.root.join("does-not-exist");
+    assert!(!mgr
+        .run(&["workdir", "wd", &missing.to_string_lossy()])
+        .status
+        .success());
+
+    // Setting a valid absolute directory (including spaces) persists and applies.
+    let set = mgr.run(&["workdir", "wd", &target_str]);
+    assert!(
+        set.status.success(),
+        "workdir set failed: {}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&set.stdout).trim(),
+        format!("workdir={target_str}")
+    );
+
+    let wd_file = fs::read_to_string(mgr.session_dir("wd").join("workdir.txt")).unwrap();
+    assert_eq!(wd_file.trim(), target_str);
+
+    // perm supports workdir target.
+    assert!(mgr
+        .run(&["perm", "wd", "grant", "group", "read", "workdir"])
+        .status
+        .success());
+    let perms = mgr.run(&["perm", "wd"]);
+    assert!(String::from_utf8_lossy(&perms.stdout).contains("workdir     : rw-r-----"));
+
+    // Spawned process runs in the configured directory.
+    assert!(mgr
+        .run(&["send", "wd", "exec sh -c 'echo CWD=$(pwd)'"])
+        .status
+        .success());
+    wait_for_stdout_contains(
+        &mgr.session_dir("wd"),
+        &format!("CWD={target_str}"),
+        Duration::from_secs(3),
+    );
+    wait_for_status_code(&mgr, "wd", 1, Duration::from_secs(3));
+
+    // Resetting via BIOS and CLI works.
+    assert!(mgr
+        .run(&["send", "wd", "workdir default"])
+        .status
+        .success());
+    let show = mgr.run(&["workdir", "wd"]);
+    assert_eq!(
+        String::from_utf8_lossy(&show.stdout).trim(),
+        "workdir=(default)"
+    );
+}

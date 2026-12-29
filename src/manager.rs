@@ -18,9 +18,9 @@ use crate::perm::{self, PermAccess};
 use crate::protocol::{decode_line, get_peer_cred, write_response, PeerCred};
 use crate::session::{
     current_euid, default_shell, manager_socket_path, read_autostart, read_program_file,
-    read_retry_settings, read_user_file, sessions_root_dir, validate_session_name,
-    validate_target_user, write_autostart, write_program_file, write_retry_settings,
-    write_user_file, SessionPaths,
+    read_retry_settings, read_user_file, read_workdir_file, sessions_root_dir,
+    validate_session_name, validate_target_user, write_autostart, write_program_file,
+    write_retry_settings, write_user_file, write_workdir_file, SessionPaths,
 };
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -237,6 +237,7 @@ impl ManagedSession {
         let retry = read_retry_settings(&self.paths);
         let autostart = read_autostart(&self.paths);
         let user = read_user_file(&self.paths);
+        let workdir = read_workdir_file(&self.paths);
         let target = self
             .last_target
             .as_ref()
@@ -256,6 +257,7 @@ impl ManagedSession {
              status={mode}\n\
              target={target}\n\
              user={}\n\
+             workdir={}\n\
              autostart={}\n\
              retry={}\n\
              retry_delay_ms={}\n\
@@ -263,6 +265,7 @@ impl ManagedSession {
              retries_used={}\n",
             self.name,
             user.as_deref().unwrap_or("(default)"),
+            workdir.as_deref().unwrap_or("(default)"),
             if autostart { "on" } else { "off" },
             if retry.enabled { "on" } else { "off" },
             retry.delay_ms,
@@ -338,6 +341,19 @@ impl ManagedSession {
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor")
             .env("CLICOLOR", "1");
+
+        if let Some(dir) = read_workdir_file(&self.paths) {
+            let p = Path::new(&dir);
+            if !p.is_absolute() || !p.is_dir() {
+                let msg = format!("working directory '{dir}' does not exist or is not an absolute directory");
+                self.log_err(&format!("[kioskses] {msg}\n"));
+                self.last_target = Some(target);
+                self.state = RunState::Idle;
+                self.write_state_file();
+                return Err(msg);
+            }
+            cmd.current_dir(p);
+        }
 
         let configured_user = read_user_file(&self.paths);
         let drop_to = if let Some(ref user_name) = configured_user {
@@ -452,6 +468,8 @@ impl ManagedSession {
             "off"
         };
         let user_display = read_user_file(&self.paths).unwrap_or_else(|| "(default)".to_string());
+        let workdir_display =
+            read_workdir_file(&self.paths).unwrap_or_else(|| "(default)".to_string());
         let last = self
             .last_target
             .as_ref()
@@ -463,6 +481,7 @@ impl ManagedSession {
              \x20 shell                   start the default shell ({})\n\
              \x20 exec <cli...>           run a program with arguments\n\
              \x20 user [name|default]     show or set user for new processes\n\
+             \x20 workdir [path|default]  show or set working directory for new processes\n\
              \x20 autostart [on|off]      show or set autostart on manager boot\n\
              \x20 perm [grant|revoke ...] show or change session permissions\n\
              \x20 retry on|off            enable/disable automatic retries\n\
@@ -471,7 +490,7 @@ impl ManagedSession {
              \x20 retry                   immediately retry last target\n\
              \x20 Ctrl-D                  cancel an active retry countdown\n\
              \n\
-             Settings: user={user_display}, autostart={autostart}, retry={}, delay={}ms, times={}, last={last}\n",
+             Settings: user={user_display}, workdir={workdir_display}, autostart={autostart}, retry={}, delay={}ms, times={}, last={last}\n",
             self.name,
             self.default_shell,
             if retry.enabled { "on" } else { "off" },
@@ -713,6 +732,60 @@ impl ManagedSession {
         Ok(msg)
     }
 
+    fn handle_workdir(&mut self, args: &[&str], uid: u32) -> Result<String, String> {
+        if args.is_empty() {
+            if !perm::caller_can_view_dir(&self.paths.root, uid).unwrap_or(false)
+                && !perm::caller_has_access(&self.paths.workdir_file, PermAccess::Read, uid)
+                    .unwrap_or(false)
+            {
+                return Err("permission denied: cannot read 'workdir'".to_string());
+            }
+            let cur = read_workdir_file(&self.paths).unwrap_or_else(|| "(default)".to_string());
+            let msg = format!("workdir={cur}");
+            self.log_out(&format!("\x1b[1;36m[kioskses]\x1b[0m {msg}\n"));
+            return Ok(msg);
+        }
+
+        self.require_access(&self.paths.workdir_file, PermAccess::Write, "workdir", uid)?;
+        if matches!(self.state, RunState::Running { .. }) {
+            return Err(
+                "cannot change workdir while a process is running (applies only to new processes)"
+                    .to_string(),
+            );
+        }
+        if args.len() != 1 {
+            return Err("usage: workdir [path | default]".to_string());
+        }
+
+        if args[0] == "default" {
+            write_workdir_file(&self.paths, None).map_err(|e| e.to_string())?;
+            self.write_state_file();
+            self.log_out("\x1b[1;36m[kioskses]\x1b[0m workdir reset to daemon default\n");
+            return Ok("workdir=(default)".to_string());
+        }
+
+        let dir = args[0];
+        let p = Path::new(dir);
+        if !p.is_absolute() {
+            return Err(format!(
+                "working directory '{dir}' must be an absolute path"
+            ));
+        }
+        if !p.is_dir() {
+            return Err(format!(
+                "working directory '{dir}' does not exist or is not a directory"
+            ));
+        }
+
+        write_workdir_file(&self.paths, Some(dir)).map_err(|e| e.to_string())?;
+        self.write_state_file();
+        let msg = format!("workdir={dir}");
+        self.log_out(&format!(
+            "\x1b[1;36m[kioskses]\x1b[0m workdir set to {dir}\n"
+        ));
+        Ok(msg)
+    }
+
     fn handle_perm(&mut self, args: &[&str], uid: u32) -> Result<String, String> {
         match perm::parse_perm_args(args) {
             Ok(None) => {
@@ -816,6 +889,19 @@ impl ManagedSession {
             "retry" => self.handle_retry(&arg_vec, uid),
             "autostart" => self.handle_autostart(&arg_vec, uid),
             "user" => self.handle_user(&arg_vec, uid),
+            "workdir" => {
+                if rest.is_empty() {
+                    self.handle_workdir(&[], uid)
+                } else {
+                    match split_args(rest) {
+                        Ok(parsed) => {
+                            let refs: Vec<&str> = parsed.iter().map(String::as_str).collect();
+                            self.handle_workdir(&refs, uid)
+                        }
+                        Err(e) => Err(format!("parse error: {e}")),
+                    }
+                }
+            }
             "perm" => self.handle_perm(&arg_vec, uid),
             _ => Err(format!(
                 "unknown command '{cmd}'. Type 'help' for internal commands."
@@ -922,6 +1008,7 @@ fn create_session_files(
             &paths.autostart_file,
             &paths.program_file,
             &paths.permissions_file,
+            &paths.workdir_file,
         ] {
             let _ = chown_path(f, owner_uid, owner_gid);
         }
@@ -1146,6 +1233,16 @@ fn dispatch_request(
                 return Err(format!("session '{name}' not found"));
             };
             session.handle_user(&args[1..], uid)
+        }
+        "workdir" => {
+            let Some(&name) = args.first() else {
+                return Err("usage: workdir <name> [path|default]".to_string());
+            };
+            validate_session_name(name).map_err(|e| e.to_string())?;
+            let Some(session) = sessions.get_mut(name) else {
+                return Err(format!("session '{name}' not found"));
+            };
+            session.handle_workdir(&args[1..], uid)
         }
         "perm" => {
             let Some(&name) = args.first() else {

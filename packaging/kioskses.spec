@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           kioskses
-Version:        0.1.1
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Manage named permanent shell sessions through a manager daemon
 
@@ -55,6 +55,9 @@ install -D -m 0644 packaging/kioskses.service %{buildroot}%{_unitdir}/kioskses.s
 %{_unitdir}/kioskses.service
 
 %changelog
+* Tue Dec 29 2026 Jan Aleksander Strąkowski <janstrakowski@proton.me> - 0.2.0-1
+- Add per-session working directory (workdir) setting, CLI/BIOS commands, and permission target
+
 * Tue Dec 29 2026 Jan Aleksander Strąkowski <janstrakowski@proton.me> - 0.1.1-1
 - Default client socket path to /run/kioskses/control.sock for non-root users
 - Change acl dependency from Recommends to Requires

@@ -35,6 +35,7 @@ pub enum PermTarget {
     Console,
     Permissions,
     User,
+    Workdir,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,12 +64,13 @@ impl PermTarget {
             PermTarget::Console => "console",
             PermTarget::Permissions => "permissions",
             PermTarget::User => "user",
+            PermTarget::Workdir => "workdir",
         }
     }
 }
 
 pub const PERM_USAGE: &str =
-    "usage: perm [grant|revoke <owner|group|others|user <name>> <read|write> <retry|autostart|program|console|permissions|user>]";
+    "usage: perm [grant|revoke <owner|group|others|user <name>> <read|write> <retry|autostart|program|console|permissions|user|workdir>]";
 
 /// Parse arguments after the `perm` keyword.
 /// Returns `Ok(None)` when no arguments are given (list permissions).
@@ -113,6 +115,7 @@ pub fn parse_perm_args(args: &[&str]) -> Result<Option<PermCommand>, String> {
         "console" => PermTarget::Console,
         "permissions" => PermTarget::Permissions,
         "user" => PermTarget::User,
+        "workdir" => PermTarget::Workdir,
         _ => return Err(PERM_USAGE.to_string()),
     };
 
@@ -132,6 +135,7 @@ pub fn target_files(paths: &SessionPaths, target: PermTarget, access: PermAccess
         PermTarget::Program => vec![paths.program_file.clone()],
         PermTarget::Permissions => vec![paths.permissions_file.clone()],
         PermTarget::User => vec![paths.user_file.clone()],
+        PermTarget::Workdir => vec![paths.workdir_file.clone()],
         PermTarget::Console => match access {
             PermAccess::Read => vec![
                 paths.stdout_log.clone(),
@@ -158,6 +162,7 @@ pub fn ensure_setting_files(paths: &SessionPaths) -> io::Result<()> {
     ensure_file_with_mode(&paths.program_file, 0o600)?;
     ensure_file_with_mode(&paths.permissions_file, 0o600)?;
     ensure_file_with_mode(&paths.user_file, 0o600)?;
+    ensure_file_with_mode(&paths.workdir_file, 0o600)?;
     Ok(())
 }
 
@@ -441,6 +446,7 @@ pub fn format_perms(paths: &SessionPaths) -> String {
         format_file_perms("console(in) ", &paths.stdin_pipe),
         format_file_perms("permissions ", &paths.permissions_file),
         format_file_perms("user        ", &paths.user_file),
+        format_file_perms("workdir     ", &paths.workdir_file),
     ];
     lines.join("\n")
 }

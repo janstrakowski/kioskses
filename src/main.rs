@@ -113,11 +113,18 @@ enum Commands {
         /// Username to run as, or "default" to reset to the manager user
         user: Option<String>,
     },
+    /// Show or set the working directory for newly started processes (takes effect only when in BIOS/idle)
+    Workdir {
+        /// Session name
+        name: String,
+        /// Absolute directory path, or "default" to reset to the manager working directory
+        path: Option<String>,
+    },
     /// Show or change session permissions (grant/revoke owner|group|others|user <name> read|write <target>)
     Perm {
         /// Session name
         name: String,
-        /// Permission specification: grant|revoke owner|group|others|user <name> read|write retry|autostart|program|console|permissions|user
+        /// Permission specification: grant|revoke owner|group|others|user <name> read|write retry|autostart|program|console|permissions|user|workdir
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
     },
@@ -218,6 +225,14 @@ fn main() -> ExitCode {
             };
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
             call_manager("user", &refs).map(|msg| println!("{msg}"))
+        }
+        Commands::Workdir { name, path } => {
+            let owned: Vec<String> = match path {
+                None => vec![name],
+                Some(p) => vec![name, p],
+            };
+            let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+            call_manager("workdir", &refs).map(|msg| println!("{msg}"))
         }
         Commands::Perm { name, args } => {
             let mut owned = Vec::with_capacity(1 + args.len());

@@ -17,6 +17,7 @@ pub struct SessionPaths {
     pub program_file: PathBuf,
     pub permissions_file: PathBuf,
     pub user_file: PathBuf,
+    pub workdir_file: PathBuf,
 }
 
 impl SessionPaths {
@@ -34,6 +35,7 @@ impl SessionPaths {
             program_file: root.join("program.txt"),
             permissions_file: root.join("permissions.txt"),
             user_file: root.join("user.txt"),
+            workdir_file: root.join("workdir.txt"),
             root,
         }
     }
@@ -123,6 +125,7 @@ pub struct SessionState {
     pub mode: SessionMode,
     pub target: String,
     pub user: Option<String>,
+    pub workdir: Option<String>,
     pub autostart: bool,
     pub retry_enabled: bool,
     pub retry_delay_ms: u64,
@@ -137,6 +140,7 @@ impl Default for SessionState {
             mode: SessionMode::Idle,
             target: String::new(),
             user: None,
+            workdir: None,
             autostart: false,
             retry_enabled: false,
             retry_delay_ms: 1000,
@@ -165,6 +169,13 @@ pub fn parse_session_state(content: &str) -> SessionState {
             "target" => state.target = v.to_string(),
             "user" => {
                 state.user = if v.is_empty() || v == "(default)" {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
+            }
+            "workdir" => {
+                state.workdir = if v.is_empty() || v == "(default)" {
                     None
                 } else {
                     Some(v.to_string())
@@ -276,6 +287,21 @@ pub fn write_user_file(paths: &SessionPaths, user: Option<&str>) -> io::Result<(
         _ => String::new(),
     };
     fs::write(&paths.user_file, content)
+}
+
+pub fn read_workdir_file(paths: &SessionPaths) -> Option<String> {
+    fs::read_to_string(&paths.workdir_file)
+        .ok()
+        .map(|s| s.trim_end_matches(&['\n', '\r'][..]).to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn write_workdir_file(paths: &SessionPaths, workdir: Option<&str>) -> io::Result<()> {
+    let content = match workdir {
+        Some(d) if !d.is_empty() => format!("{d}\n"),
+        _ => String::new(),
+    };
+    fs::write(&paths.workdir_file, content)
 }
 
 pub fn read_program_file(paths: &SessionPaths) -> Option<String> {
