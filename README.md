@@ -1,9 +1,9 @@
-# KioksSes
+# KioskSes
 A Linux service for spawning persistent terminal sessions and sending input/receiving output concurrently by multiple clients.
 
 The tool provides a manager daemon that can be running as root (supporting running sessions as different users) or
 as a regular user (only can spawn sessions as the user). The daemon manages multiple terminal sessions identified by 
-name (for example "minecraft") and dedicated TUI clients can attached to access the terminal. 
+name (for example "minecraft") and dedicated TUI clients attach to access the terminal. 
 
 It features: an automatic process restart system, an auto-start system (to start a task on the daemon start),
 running processes as specific users (only if the daemon runs as root), a fine-grained permission system (allowing 
@@ -13,7 +13,7 @@ specific users to have access to specific parts or settings of a session).
 TODO.
 
 ## Basic Usage
-### Spawing a Session
+### Spawning a Session
 ```bash
 kioskses open name
 ```
@@ -27,7 +27,7 @@ Opens a TUI client for session name.
 <img width="1225" height="1378" alt="image" src="https://github.com/user-attachments/assets/25002c8a-caff-4cba-afae-3f13ecea5648" />
 
 ### Starting the First Program
-`exec command args...` or `shell` for the default shell in KioksSes "BIOS".
+`exec command args...` or `shell` for the default shell in KioskSes "BIOS".
 <img width="1225" height="1378" alt="image" src="https://github.com/user-attachments/assets/fb6d6030-20ff-476c-9985-8001ae4b0261" />
 
 It runs in a TUI. Scroll with your mouse wheel.
@@ -38,7 +38,7 @@ The session persists even after your terminal is closed.
 ### Automatic restarts
 In KioskSes "BIOS" or as a CLI subcommand use `retry ...`. `retry on/off` turns on/off the feature for a session.
 ```
-$ kioskses retry name on
+$ kioskses retry <name> on
 or
 retry on
 in "BIOS"
@@ -46,10 +46,12 @@ in "BIOS"
 
 `retry times <max_retries>` limits the number of retries. 3 by default.
 
-`retry delay` delay between the process going down and a retry.
+`retry delay <ms>` delay between the process going down and a retry.
 
 ### Autostart
 A session can start with the start of the daemon (usually the start of the OS). `autostart on/off` in "BIOS" 
 or as a CLI subcommand.
 ### More Details
 See [AI_DOCUMENTATION.md](AI_DOCUMENTATION.md).
+## License
+[MIT-NC](LICENSE.txt).
