@@ -109,7 +109,10 @@ impl ExecTarget {
     fn to_program_line(&self) -> String {
         match self {
             ExecTarget::Shell(s) => format!("shell={s}"),
-            ExecTarget::Exec(args) => format!("exec={}", args.join(" ")),
+            ExecTarget::Exec(args) => {
+                let quoted: Vec<String> = args.iter().map(|a| quote_arg(a)).collect();
+                format!("exec={}", quoted.join(" "))
+            }
         }
     }
 
@@ -1288,6 +1291,28 @@ pub fn run_manager() -> io::Result<()> {
     Ok(())
 }
 
+/// Quote an argv item so `split_args` reconstructs it losslessly.
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\'' | '"' | '\\'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for c in arg.chars() {
+        if c == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(c);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 /// Split a CLI string into argv items respecting single quotes, double quotes, and backslash escapes.
 pub fn split_args(input: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
@@ -1383,6 +1408,19 @@ mod tests {
         }
         match ExecTarget::from_program_line("exec=sh -c 'echo hi'") {
             Some(ExecTarget::Exec(args)) => assert_eq!(args, vec!["sh", "-c", "echo hi"]),
+            other => panic!("unexpected {other:?}"),
+        }
+        let target = ExecTarget::Exec(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "echo RETRY_OK".to_string(),
+        ]);
+        let line = target.to_program_line();
+        assert_eq!(line, "exec=sh -c 'echo RETRY_OK'");
+        match ExecTarget::from_program_line(&line) {
+            Some(ExecTarget::Exec(args)) => {
+                assert_eq!(args, vec!["sh", "-c", "echo RETRY_OK"]);
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
