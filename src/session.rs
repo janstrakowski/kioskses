@@ -1,14 +1,7 @@
-use std::ffi::CString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct SessionPaths {
@@ -17,10 +10,13 @@ pub struct SessionPaths {
     pub stderr_log: PathBuf,
     pub index_log: PathBuf,
     pub stdin_pipe: PathBuf,
-    pub stdin_lock: PathBuf,
-    pub daemon_pid: PathBuf,
     pub shell_info: PathBuf,
     pub state_info: PathBuf,
+    pub retry_file: PathBuf,
+    pub autostart_file: PathBuf,
+    pub program_file: PathBuf,
+    pub permissions_file: PathBuf,
+    pub user_file: PathBuf,
 }
 
 impl SessionPaths {
@@ -31,13 +27,97 @@ impl SessionPaths {
             stderr_log: root.join("stderr.log"),
             index_log: root.join("index.log"),
             stdin_pipe: root.join("stdin.pipe"),
-            stdin_lock: root.join("stdin.lock"),
-            daemon_pid: root.join("daemon.pid"),
             shell_info: root.join("shell.info"),
             state_info: root.join("state.info"),
+            retry_file: root.join("retry.txt"),
+            autostart_file: root.join("autostart.txt"),
+            program_file: root.join("program.txt"),
+            permissions_file: root.join("permissions.txt"),
+            user_file: root.join("user.txt"),
             root,
         }
     }
+}
+
+/// Resolve the manager control socket path.
+/// Precedence:
+/// 1. `KIOSKSES_SOCKET` env var (for isolated tests / custom deployments)
+/// 2. `/run/kioskses/control.sock` when running as root (uid 0)
+/// 3. `$XDG_RUNTIME_DIR/kioskses/control.sock` (or `/tmp/kioskses-$UID/control.sock`)
+pub fn manager_socket_path() -> PathBuf {
+    if let Ok(p) = std::env::var("KIOSKSES_SOCKET") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if current_euid() == 0 {
+        return PathBuf::from("/run/kioskses/control.sock");
+    }
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("kioskses").join("control.sock");
+        }
+    }
+    PathBuf::from(format!("/tmp/kioskses-{}/control.sock", current_euid()))
+}
+
+/// Resolve the root directory containing named session subdirectories.
+/// Precedence:
+/// 1. `KIOSKSES_SESSIONS_DIR` env var
+/// 2. `/var/lib/kioskses/sessions` when running as root (uid 0)
+/// 3. `$XDG_STATE_HOME/kioskses/sessions` (or `$HOME/.local/state/kioskses/sessions`)
+pub fn sessions_root_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("KIOSKSES_SESSIONS_DIR") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    if current_euid() == 0 {
+        return PathBuf::from("/var/lib/kioskses/sessions");
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return PathBuf::from(xdg).join("kioskses").join("sessions");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("kioskses")
+                .join("sessions");
+        }
+    }
+    PathBuf::from(format!("/tmp/kioskses-{}/sessions", current_euid()))
+}
+
+/// Validate a session name strictly to prevent path traversal or ambiguous names.
+pub fn validate_session_name(name: &str) -> io::Result<()> {
+    if name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session name cannot be empty",
+        ));
+    }
+    if name == "." || name == ".." {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid session name '{name}'"),
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid session name '{name}': use only ASCII letters, digits, '.', '_', or '-'"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,11 +131,13 @@ pub enum SessionMode {
 pub struct SessionState {
     pub mode: SessionMode,
     pub target: String,
+    pub user: Option<String>,
+    pub autostart: bool,
     pub retry_enabled: bool,
     pub retry_delay_ms: u64,
     pub retry_times: u32,
     pub retries_used: u32,
-    pub countdown_until_ms: u64,
+    pub countdown_remaining_ms: u64,
 }
 
 impl Default for SessionState {
@@ -63,58 +145,157 @@ impl Default for SessionState {
         Self {
             mode: SessionMode::Idle,
             target: String::new(),
+            user: None,
+            autostart: false,
             retry_enabled: false,
             retry_delay_ms: 1000,
             retry_times: 3,
             retries_used: 0,
-            countdown_until_ms: 0,
+            countdown_remaining_ms: 0,
         }
     }
 }
 
-pub fn read_session_state(paths: &SessionPaths) -> SessionState {
+pub fn parse_session_state(content: &str) -> SessionState {
     let mut state = SessionState::default();
-    let Ok(content) = fs::read_to_string(&paths.state_info) else {
-        return state;
-    };
     for line in content.lines() {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
+        let v = v.trim();
         match k.trim() {
-            "mode" => {
-                state.mode = match v.trim() {
+            "status" | "mode" => {
+                state.mode = match v {
                     "running" => SessionMode::Running,
                     "countdown" => SessionMode::Countdown,
                     _ => SessionMode::Idle,
                 };
             }
             "target" => state.target = v.to_string(),
-            "retry" => state.retry_enabled = v.trim() == "on",
+            "user" => {
+                state.user = if v.is_empty() || v == "(default)" {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
+            }
+            "autostart" => state.autostart = v == "on",
+            "retry" => state.retry_enabled = v == "on",
             "retry_delay_ms" => {
-                if let Ok(n) = v.trim().parse::<u64>() {
+                if let Ok(n) = v.parse::<u64>() {
                     state.retry_delay_ms = n;
                 }
             }
             "retry_times" => {
-                if let Ok(n) = v.trim().parse::<u32>() {
+                if let Ok(n) = v.parse::<u32>() {
                     state.retry_times = n;
                 }
             }
             "retries_used" => {
-                if let Ok(n) = v.trim().parse::<u32>() {
+                if let Ok(n) = v.parse::<u32>() {
                     state.retries_used = n;
                 }
             }
-            "countdown_until_ms" => {
-                if let Ok(n) = v.trim().parse::<u64>() {
-                    state.countdown_until_ms = n;
+            "countdown_remaining_ms" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    state.countdown_remaining_ms = n;
                 }
             }
             _ => {}
         }
     }
     state
+}
+
+#[derive(Debug, Clone)]
+pub struct RetrySettings {
+    pub enabled: bool,
+    pub delay_ms: u64,
+    pub times: u32,
+}
+
+impl Default for RetrySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            delay_ms: 1000,
+            times: 3,
+        }
+    }
+}
+
+pub fn read_retry_settings(paths: &SessionPaths) -> RetrySettings {
+    let mut cfg = RetrySettings::default();
+    let Ok(content) = fs::read_to_string(&paths.retry_file) else {
+        return cfg;
+    };
+    for line in content.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "enabled" | "retry" => cfg.enabled = matches!(v, "on" | "true" | "1"),
+            "delay_ms" => {
+                if let Ok(n) = v.parse::<u64>() {
+                    cfg.delay_ms = n;
+                }
+            }
+            "times" => {
+                if let Ok(n) = v.parse::<u32>() {
+                    cfg.times = n;
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+pub fn write_retry_settings(paths: &SessionPaths, cfg: &RetrySettings) -> io::Result<()> {
+    let content = format!(
+        "enabled={}\ndelay_ms={}\ntimes={}\n",
+        if cfg.enabled { "on" } else { "off" },
+        cfg.delay_ms,
+        cfg.times
+    );
+    fs::write(&paths.retry_file, content)
+}
+
+pub fn read_autostart(paths: &SessionPaths) -> bool {
+    fs::read_to_string(&paths.autostart_file)
+        .map(|s| matches!(s.trim(), "on" | "true" | "1"))
+        .unwrap_or(false)
+}
+
+pub fn write_autostart(paths: &SessionPaths, enabled: bool) -> io::Result<()> {
+    fs::write(&paths.autostart_file, if enabled { "on\n" } else { "off\n" })
+}
+
+pub fn read_user_file(paths: &SessionPaths) -> Option<String> {
+    fs::read_to_string(&paths.user_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn write_user_file(paths: &SessionPaths, user: Option<&str>) -> io::Result<()> {
+    let content = match user {
+        Some(u) if !u.is_empty() => format!("{u}\n"),
+        _ => String::new(),
+    };
+    fs::write(&paths.user_file, content)
+}
+
+pub fn read_program_file(paths: &SessionPaths) -> Option<String> {
+    fs::read_to_string(&paths.program_file)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn write_program_file(paths: &SessionPaths, program: &str) -> io::Result<()> {
+    fs::write(&paths.program_file, format!("{program}\n"))
 }
 
 pub fn default_shell() -> String {
@@ -124,281 +305,195 @@ pub fn default_shell() -> String {
         .unwrap_or_else(|| "/bin/sh".to_string())
 }
 
-pub fn validate_session(dir: &Path) -> io::Result<SessionPaths> {
-    if !dir.is_dir() {
+#[derive(Debug, Clone)]
+pub struct UserSpec {
+    pub name: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub home: String,
+    pub shell: String,
+    pub groups: Vec<libc::gid_t>,
+}
+
+pub fn current_euid() -> u32 {
+    // SAFETY: geteuid() is always safe and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Resolve a system username via getpwnam_r and fetch its supplementary groups.
+pub fn resolve_user(name: &str) -> io::Result<UserSpec> {
+    if name.is_empty() {
         return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("session directory does not exist: {}", dir.display()),
+            io::ErrorKind::InvalidInput,
+            "username cannot be empty",
         ));
     }
-    let paths = SessionPaths::new(dir);
-    if !paths.stdin_pipe.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("missing stdin pipe: {}", paths.stdin_pipe.display()),
-        ));
-    }
-    if !paths.stdin_lock.exists() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("missing stdin lock: {}", paths.stdin_lock.display()),
-        ));
-    }
-    Ok(paths)
-}
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "username contains NUL byte"))?;
 
-pub fn read_daemon_pid(paths: &SessionPaths) -> Option<i32> {
-    let mut contents = String::new();
-    File::open(&paths.daemon_pid)
-        .ok()?
-        .read_to_string(&mut contents)
-        .ok()?;
-    contents.trim().parse::<i32>().ok()
-}
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
 
-pub fn is_pid_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
-    }
-    // SAFETY: kill(pid, 0) sends no signal, only checks process existence/permission.
-    let rc = unsafe { libc::kill(pid, 0) };
-    if rc == 0 {
-        true
-    } else {
-        io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-}
-
-pub fn is_daemon_running(paths: &SessionPaths) -> bool {
-    read_daemon_pid(paths).map(is_pid_alive).unwrap_or(false)
-}
-
-fn create_fifo(path: &Path, mode: libc::mode_t) -> io::Result<()> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    // SAFETY: c_path is a valid NUL-terminated C string.
-    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), mode) };
-    if rc != 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EEXIST) {
-            return Err(err);
+    loop {
+        // SAFETY: pwd, buf, c_name, and result are all valid pointers for the call.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_name.as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf.len() >= 1024 * 1024 {
+                return Err(io::Error::other("buffer limit exceeded resolving user"));
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
         }
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc));
+        }
+        break;
     }
-    Ok(())
-}
 
-fn ensure_file(path: &Path) -> io::Result<()> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map(|_| ())
-}
-
-pub fn open_session(dir: &Path, shell: Option<String>) -> io::Result<(SessionPaths, i32)> {
-    fs::create_dir_all(dir)?;
-    let abs_dir = fs::canonicalize(dir)?;
-    let paths = SessionPaths::new(&abs_dir);
-
-    if is_daemon_running(&paths) {
-        let pid = read_daemon_pid(&paths).unwrap_or_default();
+    if result.is_null() {
         return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
+            io::ErrorKind::NotFound,
+            format!("user '{name}' not found"),
+        ));
+    }
+
+    // SAFETY: result is non-null and points into initialized pwd/buf.
+    let pw = unsafe { &*result };
+    let uid = pw.pw_uid;
+    let gid = pw.pw_gid;
+    let resolved_name = if pw.pw_name.is_null() {
+        name.to_string()
+    } else {
+        unsafe { CStr::from_ptr(pw.pw_name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let home = if pw.pw_dir.is_null() {
+        "/".to_string()
+    } else {
+        unsafe { CStr::from_ptr(pw.pw_dir) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let shell = if pw.pw_shell.is_null() {
+        "/bin/sh".to_string()
+    } else {
+        unsafe { CStr::from_ptr(pw.pw_shell) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let groups = get_groups_for_user(&c_name, gid)?;
+
+    Ok(UserSpec {
+        name: resolved_name,
+        uid,
+        gid,
+        home,
+        shell,
+        groups,
+    })
+}
+
+/// Resolve a UID to its primary username + supplementary group IDs.
+pub fn resolve_uid_groups(uid: u32) -> Vec<libc::gid_t> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+
+    loop {
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE {
+            if buf.len() >= 1024 * 1024 {
+                return Vec::new();
+            }
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return Vec::new();
+        }
+        break;
+    }
+
+    let pw = unsafe { &*result };
+    if pw.pw_name.is_null() {
+        return vec![pw.pw_gid];
+    }
+    let c_name = unsafe { CStr::from_ptr(pw.pw_name) };
+    get_groups_for_user(c_name, pw.pw_gid).unwrap_or_else(|_| vec![pw.pw_gid])
+}
+
+fn get_groups_for_user(c_name: &CStr, gid: u32) -> io::Result<Vec<libc::gid_t>> {
+    let mut ngroups: libc::c_int = 64;
+    let mut groups: Vec<libc::gid_t> = vec![0; ngroups as usize];
+    loop {
+        let rc = unsafe {
+            libc::getgrouplist(
+                c_name.as_ptr(),
+                gid as libc::gid_t,
+                groups.as_mut_ptr(),
+                &mut ngroups,
+            )
+        };
+        if rc == -1 {
+            if ngroups > 65536 {
+                return Err(io::Error::other("too many supplementary groups"));
+            }
+            groups.resize(ngroups as usize, 0);
+            continue;
+        }
+        groups.truncate(ngroups.max(0) as usize);
+        break;
+    }
+    Ok(groups)
+}
+
+/// Resolve a user and ensure the current manager process is allowed to run programs as them.
+pub fn validate_target_user(name: &str) -> io::Result<UserSpec> {
+    let spec = resolve_user(name)?;
+    let euid = current_euid();
+    if spec.uid != euid && euid != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
             format!(
-                "session already running at {} (pid {})",
-                paths.root.display(),
-                pid
+                "switching to user '{}' (uid {}) requires the manager daemon to run as root",
+                spec.name, spec.uid
             ),
         ));
     }
-
-    // Clear stale PID file if present.
-    let _ = fs::remove_file(&paths.daemon_pid);
-
-    ensure_file(&paths.stdout_log)?;
-    ensure_file(&paths.stderr_log)?;
-    ensure_file(&paths.index_log)?;
-    ensure_file(&paths.stdin_lock)?;
-    create_fifo(&paths.stdin_pipe, 0o600)?;
-
-    let shell_cmd = shell.unwrap_or_else(default_shell);
-    fs::write(&paths.shell_info, format!("{shell_cmd}\n"))?;
-
-    let exe = std::env::current_exe()?;
-    let mut cmd = Command::new(exe);
-    cmd.arg("__daemon")
-        .arg(&paths.root)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    // SAFETY: setsid() is async-signal-safe and detaches the daemon into its own session.
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = cmd.spawn()?;
-
-    // Wait briefly for the daemon to write daemon.pid so we know startup succeeded.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        if let Some(pid) = read_daemon_pid(&paths) {
-            if is_pid_alive(pid) {
-                return Ok((paths, pid));
-            }
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(io::Error::other(format!(
-                "daemon exited prematurely with status {status}"
-            )));
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out waiting for daemon to start",
-            ));
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
+    Ok(spec)
 }
 
-/// Guard holding an exclusive flock on the session's `stdin.lock` file.
-pub struct StdinLock {
-    file: File,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl StdinLock {
-    pub fn acquire(paths: &SessionPaths) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&paths.stdin_lock)?;
-
-        let fd = file.as_raw_fd();
-        loop {
-            // SAFETY: fd is a valid open file descriptor.
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-            if rc == 0 {
-                return Ok(Self { file });
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
+    #[test]
+    fn validates_session_names() {
+        assert!(validate_session_name("my-app_01.prod").is_ok());
+        assert!(validate_session_name("").is_err());
+        assert!(validate_session_name(".").is_err());
+        assert!(validate_session_name("..").is_err());
+        assert!(validate_session_name("../etc").is_err());
+        assert!(validate_session_name("a/b").is_err());
+        assert!(validate_session_name("has space").is_err());
     }
-}
-
-impl Drop for StdinLock {
-    fn drop(&mut self) {
-        let fd = self.file.as_raw_fd();
-        // SAFETY: fd is valid and owned by self.file.
-        unsafe {
-            libc::flock(fd, libc::LOCK_UN);
-        }
-    }
-}
-
-/// Acquire the stdin lock, write one line to the session's stdin FIFO, and release the lock.
-pub fn send_line(dir: &Path, line: &str) -> io::Result<()> {
-    let paths = validate_session(dir)?;
-    let _lock = StdinLock::acquire(&paths)?;
-
-    let mut pipe = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(&paths.stdin_pipe)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(libc::ENXIO) {
-                io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    format!(
-                        "no daemon reading stdin pipe at {} (session may have exited)",
-                        paths.root.display()
-                    ),
-                )
-            } else {
-                e
-            }
-        })?;
-
-    let mut payload = line.as_bytes().to_vec();
-    if !payload.ends_with(b"\n") {
-        payload.push(b'\n');
-    }
-
-    let mut written = 0;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while written < payload.len() {
-        match pipe.write(&payload[written..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "failed to write line to stdin pipe",
-                ));
-            }
-            Ok(n) => written += n,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "timed out writing to stdin pipe",
-                    ));
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    pipe.flush()?;
-    Ok(())
-}
-
-/// Acquire the stdin lock, write a Ctrl-D cancel signal, and release the lock.
-pub fn send_cancel(dir: &Path) -> io::Result<()> {
-    send_line(dir, "\x04")
-}
-
-/// Stop a running session's daemon (if any) and delete its session directory.
-pub fn close_session(dir: &Path) -> io::Result<Option<i32>> {
-    let paths = validate_session(dir)?;
-    let stopped_pid = match read_daemon_pid(&paths) {
-        Some(pid) if is_pid_alive(pid) => {
-            // Daemon was spawned in its own session via setsid(), so -pid targets its process group.
-            let rc = unsafe { libc::kill(-pid, libc::SIGTERM) };
-            if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                unsafe { libc::kill(pid, libc::SIGTERM) };
-            }
-
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while is_pid_alive(pid) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(25));
-            }
-
-            if is_pid_alive(pid) {
-                let rc = unsafe { libc::kill(-pid, libc::SIGKILL) };
-                if rc != 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                    unsafe { libc::kill(pid, libc::SIGKILL) };
-                }
-                let kill_deadline = Instant::now() + Duration::from_secs(1);
-                while is_pid_alive(pid) && Instant::now() < kill_deadline {
-                    thread::sleep(Duration::from_millis(25));
-                }
-            }
-            Some(pid)
-        }
-        _ => None,
-    };
-
-    fs::remove_dir_all(&paths.root)?;
-    Ok(stopped_pid)
 }

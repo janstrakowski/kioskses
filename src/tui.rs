@@ -1,6 +1,5 @@
 use std::io::{self, Stdout};
-use std::path::Path;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -19,9 +18,9 @@ use ratatui::Terminal;
 
 use crate::ansi::parse_ansi_line;
 use crate::log_reader::{LogReader, StreamKind};
+use crate::protocol::send_request;
 use crate::session::{
-    is_daemon_running, read_session_state, send_cancel, send_line, validate_session, SessionMode,
-    SessionPaths, SessionState,
+    manager_socket_path, parse_session_state, SessionMode, SessionPaths, SessionState,
 };
 
 struct TerminalGuard {
@@ -59,7 +58,8 @@ impl Drop for TerminalGuard {
 }
 
 struct App {
-    paths: SessionPaths,
+    name: String,
+    sock: std::path::PathBuf,
     reader: LogReader,
     /// Number of lines scrolled up from the bottom (0 = pinned to live tail).
     scroll_from_bottom: usize,
@@ -77,15 +77,19 @@ struct App {
 }
 
 impl App {
-    fn new(paths: SessionPaths, viewport_height: usize) -> io::Result<Self> {
-        let mut reader = LogReader::open(paths.clone())?;
+    fn new(name: String, paths: SessionPaths, viewport_height: usize) -> io::Result<Self> {
+        let mut reader = LogReader::open(paths)?;
         let initial_lines = viewport_height.saturating_mul(2).max(100);
         reader.load_tail(initial_lines)?;
-        let daemon_running = is_daemon_running(&paths);
-        let session_state = read_session_state(&paths);
+        let sock = manager_socket_path();
+        let (daemon_running, session_state) = match send_request(&sock, "status", &[&name]) {
+            Ok(Ok(body)) => (true, parse_session_state(&body)),
+            _ => (false, SessionState::default()),
+        };
 
         Ok(Self {
-            paths,
+            name,
+            sock,
             reader,
             scroll_from_bottom: 0,
             input: String::new(),
@@ -133,9 +137,12 @@ impl App {
             }
         }
 
-        match send_line(&self.paths.root, &line) {
-            Ok(()) => {
+        match send_request(&self.sock, "send", &[&self.name, &line]) {
+            Ok(Ok(_)) => {
                 self.scroll_from_bottom = 0;
+            }
+            Ok(Err(msg)) => {
+                self.set_status(format!("error: {msg}"));
             }
             Err(e) => {
                 self.set_status(format!("send error: {e}"));
@@ -152,8 +159,10 @@ impl App {
                 }
                 KeyCode::Char('d') => {
                     if self.session_state.mode == SessionMode::Countdown {
-                        if let Err(e) = send_cancel(&self.paths.root) {
-                            self.set_status(format!("cancel error: {e}"));
+                        match send_request(&self.sock, "cancel", &[&self.name]) {
+                            Ok(Ok(_)) => {}
+                            Ok(Err(msg)) => self.set_status(format!("cancel error: {msg}")),
+                            Err(e) => self.set_status(format!("cancel error: {e}")),
                         }
                     } else {
                         self.should_quit = true;
@@ -281,8 +290,15 @@ impl App {
         }
 
         if self.last_status_check.elapsed() >= Duration::from_millis(100) {
-            self.daemon_running = is_daemon_running(&self.paths);
-            self.session_state = read_session_state(&self.paths);
+            match send_request(&self.sock, "status", &[&self.name]) {
+                Ok(Ok(body)) => {
+                    self.daemon_running = true;
+                    self.session_state = parse_session_state(&body);
+                }
+                _ => {
+                    self.daemon_running = false;
+                }
+            }
             self.last_status_check = Instant::now();
         }
 
@@ -319,8 +335,13 @@ impl App {
     }
 }
 
-pub fn run_tui(dir: &Path) -> io::Result<()> {
-    let paths = validate_session(dir)?;
+pub fn run_tui(name: &str) -> io::Result<()> {
+    let sock = manager_socket_path();
+    let dir_str = match send_request(&sock, "paths", &[name])? {
+        Ok(s) => s,
+        Err(msg) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg)),
+    };
+    let paths = SessionPaths::new(dir_str);
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -334,7 +355,7 @@ pub fn run_tui(dir: &Path) -> io::Result<()> {
     let size = terminal.size()?;
     let initial_height = size.height.saturating_sub(2).max(1) as usize;
 
-    let mut app = App::new(paths, initial_height)?;
+    let mut app = App::new(name.to_string(), paths, initial_height)?;
 
     loop {
         app.tick();
@@ -381,14 +402,7 @@ pub fn run_tui(dir: &Path) -> io::Result<()> {
                             .add_modifier(Modifier::BOLD),
                     ),
                     SessionMode::Countdown => {
-                        let now_ms = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let rem_ms = app
-                            .session_state
-                            .countdown_until_ms
-                            .saturating_sub(now_ms);
+                        let rem_ms = app.session_state.countdown_remaining_ms;
                         let attempt = app.session_state.retries_used + 1;
                         let total = app.session_state.retry_times;
                         Span::styled(
@@ -423,7 +437,7 @@ pub fn run_tui(dir: &Path) -> io::Result<()> {
             } else {
                 Line::from(vec![
                     state_badge,
-                    Span::raw(format!(" {}  [{}]  ", app.paths.root.display(), scroll_label)),
+                    Span::raw(format!(" {}  [{}]  ", app.name, scroll_label)),
                     Span::styled(hint, Style::default().fg(Color::DarkGray)),
                 ])
             };
