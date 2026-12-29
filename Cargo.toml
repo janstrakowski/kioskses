@@ -2,6 +2,9 @@
 name = "kioskses"
 version = "0.1.0"
 edition = "2021"
+description = "Run a permanent shell session backed by stdout/stderr logs and a locked stdin pipe"
+repository = "https://github.com/janstrakowski/kioskses"
+license-file = "LICENSE"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
