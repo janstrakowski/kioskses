@@ -10,7 +10,17 @@ running processes as specific users (only if the daemon runs as root), a fine-gr
 specific users to have access to specific parts or settings of a session).
 
 ## Installation
-TODO.
+### AlmaLinux 8
+Install the package.
+ ```bash
+   sudo dnf install -y https://github.com/janstrakowski/kioskses/releases/download/0.1.0/kioskses-0.1.0-1.el8.x86_64.rpm
+ ```
+
+ Enable the service.
+  ```bash
+   sudo systemctl enable --now kioskses
+   sudo systemctl status kioskses
+ ```
 
 ## Basic Usage
 ### Spawning a Session
