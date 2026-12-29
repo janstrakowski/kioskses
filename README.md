@@ -1,3 +1,8 @@
+
+DISCLAIMER:
+This is fully AI coded project.
+
+---
 # KioskSes
 A Linux service for spawning persistent terminal sessions and sending input/receiving output concurrently by multiple clients.
 
